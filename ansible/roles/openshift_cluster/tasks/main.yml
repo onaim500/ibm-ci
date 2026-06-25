@@ -1,0 +1,196 @@
+---
+- name: Create OpenShift pull secret file
+  copy:
+    content: "{{ ocp_pull_secret_content }}"
+    dest: "{{ ocp_pull_secret_path }}"
+    mode: '0600'
+  when: ocp_pull_secret_content != ""
+  no_log: true
+
+- name: Copy OpenShift pull secret from local file
+  copy:
+    src: "{{ ocp_pull_secret_file }}"
+    dest: "{{ ocp_pull_secret_path }}"
+    mode: '0600'
+  when: ocp_pull_secret_file is defined and ocp_pull_secret_content == ""
+  no_log: true
+
+- name: Check if OpenShift cluster already exists
+  shell: kcli list cluster | grep -w {{ ocp_cluster_name }}
+  register: cluster_exists
+  changed_when: false
+  failed_when: false
+
+- name: Deploy OpenShift cluster with kcli
+  shell: |
+    kcli create cluster openshift \
+      -P cluster={{ ocp_cluster_name }} \
+      -P domain={{ ocp_domain }} \
+      -P network={{ ocp_network }} \
+      -P ctlplanes={{ ocp_ctlplane_count }} \
+      -P workers={{ ocp_worker_count }} \
+      -P ctlplane_memory={{ ocp_ctlplane_memory }} \
+      -P ctlplane_numcpus={{ ocp_ctlplane_cpus }} \
+      -P worker_memory={{ ocp_worker_memory }} \
+      -P worker_numcpus={{ ocp_worker_cpus }} \
+      -P disk_size={{ ocp_disk_size }} \
+      -P tag={{ ocp_tag }} \
+      -P pull_secret={{ ocp_pull_secret_path }} \
+      -P api_ip={{ ocp_api_ip }} \
+      -P version={{ ocp_version }}
+  when: cluster_exists.rc != 0
+  register: cluster_creation
+  async: 7200
+  poll: 30
+
+- name: Print the 'cluster_creation'
+  ansible.builtin.debug:
+    var: cluster_creation
+
+- name: Save cluster creation stdout
+  copy:
+    content: "{{ cluster_creation.stdout }}"
+    dest: /root/ocp_cluster_install.log
+  when: cluster_creation.changed
+
+- name: Save cluster creation stderr
+  copy:
+    content: "{{ cluster_creation.stderr }}"
+    dest: /root/ocp_cluster_install_err.log
+  when: cluster_creation.changed
+
+- name: Extract kubeadmin password from output
+  shell: |
+    grep -A 5 "kubeadmin" /root/ocp_cluster_install.log | grep -i password | awk '{print $NF}'
+  register: kubeadmin_password
+  when: cluster_creation.changed
+  failed_when: false
+
+- name: Save credentials to file
+  copy:
+    content: |
+      OpenShift Cluster Credentials
+      =============================
+      Cluster: {{ ocp_cluster_name }}.{{ ocp_domain }}
+      Console: https://console-openshift-console.apps.{{ ocp_cluster_name }}.{{ ocp_domain }}
+
+      Username: kubeadmin
+      Password: {{ kubeadmin_password.stdout | default('Check /root/ocp_cluster_install.log') }}
+
+      Kubeconfig: {{ kubeconfig_path }}
+
+      To use oc CLI:
+      export KUBECONFIG={{ kubeconfig_path }}
+      oc get nodes
+    dest: /root/ocp_credentials.txt
+    mode: '0600'
+
+- name: Copy oc CLI to /usr/local/bin
+  shell: |
+    if [ -f ./oc ]; then
+      cp oc /usr/local/bin/
+      chmod +x /usr/local/bin/oc
+    elif [ -f /root/oc ]; then
+      cp /root/oc /usr/local/bin/
+      chmod +x /usr/local/bin/oc
+    fi
+  args:
+    creates: /usr/local/bin/oc
+
+- name: Verify cluster is accessible
+  shell: |
+    export KUBECONFIG={{ kubeconfig_path }}
+    oc get nodes
+  register: cluster_nodes
+  retries: 10
+  delay: 30
+  until: cluster_nodes.rc == 0
+
+- name: Display cluster nodes
+  debug:
+    msg: "{{ cluster_nodes.stdout_lines }}"
+
+- name: Find IBM Spyre Accelerator PCI device address
+  shell: lspci -nn | grep -i 'IBM Spyre Accelerator' | awk '{print $1}' | head -n 1
+  register: spyre_pci_address_result
+  changed_when: false
+
+- name: Set Spyre PCI address fact
+  set_fact:
+    spyre_pci_address: "{{ spyre_pci_address_result.stdout }}"
+
+- name: Ensure PCI address has domain prefix
+  set_fact:
+    spyre_pci_address: "0000:{{ spyre_pci_address }}"
+  when: "':' in spyre_pci_address and not spyre_pci_address.startswith('0000:')"
+
+- name: Display Spyre PCI address
+  debug:
+    msg: "Spyre PCI address: {{ spyre_pci_address }}"
+
+- name: Create virsh PCI ID
+  set_fact:
+    spyre_virsh_pci_id: "pci_{{ spyre_pci_address | replace(':', '_') | replace('.', '_') }}"
+
+- name: Verify device exists in virsh
+  shell: virsh nodedev-list --cap pci | grep {{ spyre_virsh_pci_id }}
+  register: virsh_device_check
+  changed_when: false
+  failed_when: virsh_device_check.rc != 0
+
+- name: Detach PCI device from host
+  command: virsh nodedev-detach {{ spyre_virsh_pci_id }}
+  register: device_detach
+  failed_when: false
+
+- name: Create PCI device XML file
+  template:
+    src: pci_device.xml.j2
+    dest: /root/spyre_pci_device.xml
+    mode: '0644'
+
+- name: Attach PCI device to worker VM
+  command: virsh attach-device {{ spyre_target_vm_name }} /root/spyre_pci_device.xml --persistent
+  register: attach_result
+  failed_when: "'successfully' not in attach_result.stdout and attach_result.rc != 0"
+
+- name: Reboot worker VM to apply PCI passthrough
+  shell: |
+    virsh destroy {{ spyre_target_vm_name }} && virsh start {{ spyre_target_vm_name }}
+  register: vm_reboot
+
+- name: Wait for worker node to become NotReady (rebooting)
+  shell: |
+    export KUBECONFIG={{ kubeconfig_path }}
+    oc get node {{ spyre_target_vm_name }}.{{ ocp_domain }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+  register: node_status
+  until: node_status.stdout != "True"
+  retries: 30
+  delay: 10
+  failed_when: false
+
+- name: Wait for worker node to become Ready
+  shell: |
+    export KUBECONFIG={{ kubeconfig_path }}
+    oc get node {{ spyre_target_vm_name }}.{{ ocp_domain }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+  register: node_ready
+  until: node_ready.stdout == "True"
+  retries: 60
+  delay: 10
+
+- name: Verify PCI device is attached to VM
+  shell: |
+    export KUBECONFIG={{ kubeconfig_path }}
+    oc debug node/{{ spyre_target_vm_name }}.{{ ocp_domain }} -- chroot /host lspci -nn | grep -i ibm
+  register: pci_verify
+  retries: 5
+  delay: 10
+  until: pci_verify.rc == 0
+
+- name: Display PCI verification
+  debug:
+    msg: "PCI device verified in VM: {{ pci_verify.stdout }}"
+
+- name: Verify OpenShift cluster deployment is complete
+  debug:
+    msg: "OpenShift cluster deployed and Spyre device attached successfully"

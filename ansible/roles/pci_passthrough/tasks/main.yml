@@ -1,0 +1,100 @@
+---
+- name: Determine CPU vendor
+  shell: lscpu | grep -i "BIOS Vendor ID" | awk '{print tolower($NF)}'
+  register: cpu_vendor_result
+  changed_when: false
+
+- name: Set CPU vendor fact
+  set_fact:
+    cpu_vendor: "{{ cpu_vendor_result.stdout }}"
+
+- name: Display CPU vendor
+  debug:
+    msg: "Detected CPU vendor: {{ cpu_vendor }}"
+
+- name: Check current kernel parameters
+  shell: grubby --info=DEFAULT | grep args
+  register: current_kernel_args
+  changed_when: false
+
+- name: Update kernel parameters for IOMMU
+  command: grubby --update-kernel ALL --args="{{ cpu_vendor }}_iommu=on iommu=pt"
+  when: "'iommu=pt' not in current_kernel_args.stdout"
+  register: grubby_updated
+
+- name: Find IBM Spyre Accelerator PCI IDs
+  shell: lspci -nn | grep -i 'IBM Spyre Accelerator' | awk -F'[][]' '{print $(NF-1)}'
+  register: spyre_pci_ids_result
+  changed_when: false
+  failed_when: spyre_pci_ids_result.stdout_lines | length == 0
+
+- name: Set Spyre PCI IDs fact
+  set_fact:
+    spyre_pci_ids: "{{ spyre_pci_ids_result.stdout_lines }}"
+
+- name: Display found Spyre PCI IDs
+  debug:
+    msg: "Found {{ spyre_pci_ids | length }} Spyre accelerator(s): {{ spyre_pci_ids | join(', ') }}"
+
+- name: Create vfio-pci modprobe configuration
+  copy:
+    content: "options vfio-pci ids={{ spyre_pci_ids | join(',') }}\n"
+    dest: /etc/modprobe.d/vfio.conf
+    mode: '0644'
+  register: vfio_conf
+
+- name: Create vfio-pci module load configuration
+  copy:
+    content: "vfio-pci\n"
+    dest: /etc/modules-load.d/vfio-pci.conf
+    mode: '0644'
+  register: vfio_modules
+
+- name: Check if reboot is needed
+  set_fact:
+    reboot_needed: "{{ grubby_updated.changed or vfio_conf.changed or vfio_modules.changed }}"
+
+- name: Reboot host if needed
+  reboot:
+    reboot_timeout: "{{ reboot_timeout }}"
+    msg: "Rebooting to apply IOMMU and VFIO configuration"
+  when: reboot_needed
+
+- name: Wait for host to come back online
+  wait_for_connection:
+    timeout: "{{ reboot_timeout }}"
+  when: reboot_needed
+
+- name: Verify IOMMU is enabled (Intel)
+  shell: dmesg | grep -E "DMAR|IOMMU" | grep -i "IOMMU enabled"
+  register: iommu_check_intel
+  changed_when: false
+  failed_when: false
+  when: cpu_vendor == 'intel'
+
+- name: Verify IOMMU is enabled (AMD)
+  shell: dmesg | grep -E "DMAR|IOMMU" | grep -i "AMD-Vi"
+  register: iommu_check_amd
+  changed_when: false
+  failed_when: false
+  when: cpu_vendor == 'amd'
+
+- name: Verify VFIO is loaded
+  shell: dmesg | grep -i vfio
+  register: vfio_check
+  changed_when: false
+  failed_when: vfio_check.rc != 0
+
+- name: Display IOMMU status
+  debug:
+    msg:
+      - "IOMMU Status:"
+      - "{{ iommu_check_intel.stdout_lines | default([]) }}"
+      - "{{ iommu_check_amd.stdout_lines | default([]) }}"
+      - ""
+      - "VFIO Status:"
+      - "{{ vfio_check.stdout_lines }}"
+
+- name: Verify PCI passthrough configuration is complete
+  debug:
+    msg: "PCI passthrough configuration complete and verified"

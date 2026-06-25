@@ -1,0 +1,64 @@
+---
+- name: Install and Configure IBM Spyre Operator for OpenShift
+  hosts: ibm_hosts
+  gather_facts: true
+  become: true
+
+  pre_tasks:
+    - name: Validate required variables
+      assert:
+        that:
+          - ocp_pull_secret_content != "" or ocp_pull_secret_file is defined
+        fail_msg: "You must provide either ocp_pull_secret_content or ocp_pull_secret_file"
+
+    - name: Display installation summary
+      debug:
+        msg:
+          - "IBM Spyre Operator Installation"
+          - "================================"
+          - "Target Host: {{ inventory_hostname }}"
+          - "OpenShift Cluster: {{ ocp_cluster_name }}.{{ ocp_domain }}"
+          - "Control Planes: {{ ocp_ctlplane_count }}"
+          - "Workers: {{ ocp_worker_count }}"
+          - "Worker Memory: {{ ocp_worker_memory }}MB"
+          - "Worker CPUs: {{ ocp_worker_cpus }}"
+          - ""
+          - "This playbook will:"
+          - "  1. Configure PCI passthrough and IOMMU"
+          - "  2. Install kcli and dependencies"
+          - "  3. Deploy OpenShift cluster"
+          - "  4. Attach Spyre device to worker node"
+          - "  5. Install NFD, cert-manager, and Secondary Scheduler operators"
+          - "  6. Configure MachineConfigs for Spyre"
+          - "  7. Install IBM Spyre Operator"
+
+  roles:
+    - role: pci_passthrough
+      tags: [pci_passthrough, pci]
+
+    - role: kcli_setup
+      tags: [kcli_setup, kcli]
+
+    - role: openshift_cluster
+      tags: [openshift_cluster, openshift, ocp]
+
+    - role: spyre_prerequisites
+      tags: [spyre_prerequisites, prerequisites]
+
+    - role: spyre_operator
+      tags: [spyre_operator, spyre]
+
+  post_tasks:
+    - name: Display installation completion
+      debug:
+        msg:
+          - "Installation Complete!"
+          - "====================="
+          - "OpenShift Console: https://console-openshift-console.apps.{{ ocp_cluster_name }}.{{ ocp_domain }}"
+          - "Credentials: Check /root/ocp_credentials.txt on {{ inventory_hostname }}"
+          - "Kubeconfig: {{ kubeconfig_path }}"
+          - ""
+          - "Next steps:"
+          - "  1. Access the OpenShift console"
+          - "  2. Verify Spyre device health: oc describe spyrenodestate"
+          - "  3. Create Spyre workloads as needed"

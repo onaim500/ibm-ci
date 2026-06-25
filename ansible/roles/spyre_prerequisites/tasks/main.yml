@@ -1,0 +1,327 @@
+---
+- name: Set KUBECONFIG environment variable
+  set_fact:
+    kubeconfig_env: "KUBECONFIG={{ kubeconfig_path }}"
+
+- name: Install Node Feature Discovery (NFD) Operator
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: openshift-nfd
+    ---
+    apiVersion: operators.coreos.com/v1
+    kind: OperatorGroup
+    metadata:
+      name: nfd-operator-group
+      namespace: openshift-nfd
+    spec:
+      targetNamespaces:
+      - openshift-nfd
+    ---
+    apiVersion: operators.coreos.com/v1alpha1
+    kind: Subscription
+    metadata:
+      name: nfd
+      namespace: openshift-nfd
+    spec:
+      channel: stable
+      installPlanApproval: Automatic
+      name: nfd
+      source: redhat-operators
+      sourceNamespace: openshift-marketplace
+    EOF
+  register: nfd_install
+
+- name: Wait for NFD operator to be ready
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get csv -n openshift-nfd -o jsonpath='{.items[?(@.spec.displayName=="Node Feature Discovery Operator")].status.phase}'
+  register: nfd_status
+  until: nfd_status.stdout == "Succeeded"
+  retries: 30
+  delay: 20
+
+- name: Get the NodeFeatureDiscovery from the ALM example in the NFD package manifest
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get packagemanifest nfd -o jsonpath='{.status.channels[0].currentCSVDesc.annotations.alm-examples}' | jq .[1]
+  register: nfd_from_alm
+
+- name: Print the NodeFeatureDiscovery from ALM
+  debug:
+    var: nfd_from_alm.stdout
+
+- name: Create NFD instance
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    {{ nfd_from_alm.stdout }}
+    EOF
+  register: nfd_instance
+
+- name: Wait for NFD pods to be running
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get pods -n openshift-nfd -o jsonpath='{.items[*].status.phase}' | grep -v Running
+  register: nfd_pods
+  until: nfd_pods.stdout == ""
+  retries: 20
+  delay: 15
+  failed_when: false
+
+- name: Verify NFD labeled the Spyre node
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get node {{ spyre_target_vm_name }}.{{ ocp_domain }} -o json | jq .metadata.labels | grep -i 'feature.node.kubernetes.io/pci-1014.present'
+  register: nfd_label_check
+  retries: 10
+  delay: 15
+  until: nfd_label_check.rc == 0
+
+- name: Install cert-manager Operator
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: cert-manager-operator
+    ---
+    apiVersion: operators.coreos.com/v1
+    kind: OperatorGroup
+    metadata:
+      name: cert-manager-operator-group
+      namespace: cert-manager-operator
+    spec:
+      targetNamespaces:
+      - cert-manager-operator
+    ---
+    apiVersion: operators.coreos.com/v1alpha1
+    kind: Subscription
+    metadata:
+      name: openshift-cert-manager-operator
+      namespace: cert-manager-operator
+    spec:
+      channel: stable-v1
+      installPlanApproval: Automatic
+      name: openshift-cert-manager-operator
+      source: redhat-operators
+      sourceNamespace: openshift-marketplace
+    EOF
+  register: certmanager_install
+
+- name: Wait for cert-manager operator to be ready
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get csv -n cert-manager-operator -o jsonpath='{.items[?(@.spec.displayName=="cert-manager Operator for Red Hat OpenShift")].status.phase}'
+  register: certmanager_status
+  until: certmanager_status.stdout == "Succeeded"
+  retries: 30
+  delay: 20
+
+- name: Wait for cert-manager pods to be running
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get pods -n cert-manager -o jsonpath='{.items[*].status.phase}' 2>/dev/null | grep -v Running || echo ""
+  register: certmanager_pods
+  until: certmanager_pods.stdout == ""
+  retries: 20
+  delay: 15
+  failed_when: false
+
+- name: Install Secondary Scheduler Operator
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: openshift-secondary-scheduler-operator
+    ---
+    apiVersion: operators.coreos.com/v1
+    kind: OperatorGroup
+    metadata:
+      name: secondary-scheduler-operator-group
+      namespace: openshift-secondary-scheduler-operator
+    spec:
+      targetNamespaces:
+      - openshift-secondary-scheduler-operator
+    ---
+    apiVersion: operators.coreos.com/v1alpha1
+    kind: Subscription
+    metadata:
+      name: openshift-secondary-scheduler-operator
+      namespace: openshift-secondary-scheduler-operator
+    spec:
+      channel: stable
+      installPlanApproval: Automatic
+      name: openshift-secondary-scheduler-operator
+      source: redhat-operators
+      sourceNamespace: openshift-marketplace
+    EOF
+  register: secondary_scheduler_install
+
+# TODO: Print all the resources created above as debug/files
+
+- name: Wait for Secondary Scheduler operator to be ready
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get csv -n openshift-secondary-scheduler-operator -o jsonpath='{.items[?(@.spec.displayName=="Secondary Scheduler Operator for Red Hat OpenShift")].status.phase}'
+  register: secondary_scheduler_status
+  until: secondary_scheduler_status.stdout == "Succeeded"
+  retries: 30
+  delay: 20
+
+- name: Label worker node with spyre role
+  shell: |
+    export {{ kubeconfig_env }}
+    oc label node {{ spyre_target_vm_name }}.{{ ocp_domain }} node-role.kubernetes.io/spyre="" --overwrite
+  register: node_label
+
+- name: Verify node is labeled
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get nodes --show-labels | grep spyre
+  register: node_labels_check
+  changed_when: false
+
+- name: Display labeled nodes
+  debug:
+    msg: "{{ node_labels_check.stdout_lines }}"
+
+- name: Apply MachineConfig for AIU kernel commandline
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    apiVersion: machineconfiguration.openshift.io/v1
+    kind: MachineConfig
+    metadata:
+      labels:
+        kubernetes.io/arch: amd64
+        machineconfiguration.openshift.io/role: spyre
+      name: 05-aiu-kernel-commandline
+    spec:
+      config:
+        ignition:
+          version: 3.2.0
+        storage:
+          files:
+          - contents:
+              source: data:text/plain;charset=utf-8;base64,dmZpby1wY2kKdmZpb19pb21tdV90eXBlMQo=
+            mode: 420
+            overwrite: true
+            path: /etc/modules-load.d/vfio-pci.conf
+          - contents:
+              source: data:text/plain;charset=utf-8;base64,b3B0aW9ucyB2ZmlvLXBjaSBpZHM9MTAxNDowNmE3LDEwMTQ6MDZhOApvcHRpb25zIHZmaW8tcGNpIGVuYWJsZV9zcmlvdj0xCm9wdGlvbnMgdmZpby1wY2kgZGlzYWJsZV9pZGxlX2QzPTEK
+            mode: 420
+            overwrite: true
+            path: /etc/modprobe.d/vfio.conf
+          - contents:
+              source: data:text/plain;charset=utf-8;base64,U1VCU1lTVEVNPT0idmZpbyIsIE1PREU9IjA2NjYiCg==
+            mode: 420
+            overwrite: true
+            path: /etc/udev/rules.d/90-vfio-3.rules
+          - contents:
+              source: data:text/plain;charset=utf-8;base64,W2NyaW8ucnVudGltZV0KZGVmYXVsdF91bGltaXRzID0gWwogICAgICAgICJtZW1sb2NrPS0xOi0xIgpdCg==
+            mode: 420
+            overwrite: true
+            path: /etc/crio/crio.conf.d/10-custom
+      kernelArguments:
+      - intel_iommu=on
+      - amd_iommu=on
+      - iommu=pt
+    EOF
+  register: mc_aiu
+
+- name: Apply MachineConfig for Spyre device plugin SELinux
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    apiVersion: machineconfiguration.openshift.io/v1
+    kind: MachineConfig
+    metadata:
+      labels:
+        machineconfiguration.openshift.io/role: spyre
+      name: 50-spyre-device-plugin-selinux-minimal
+    spec:
+      config:
+        ignition:
+          version: 3.2.0
+        storage:
+          files:
+          - contents:
+              source: data:text/plain;charset=utf-8;base64,bW9kdWxlIHNweXJlX2RldmljZV9wbHVnaW5fbWluaW1hbCAxLjA7CgpyZXF1aXJlIHsKICAgIHR5cGUgY29udGFpbmVyX3Q7CiAgICB0eXBlIGNvbnRhaW5lcl9ydW50aW1lX3Q7CiAgICB0eXBlIGNvbnRhaW5lcl92YXJfcnVuX3Q7CiAgICBjbGFzcyB1bml4X3N0cmVhbV9zb2NrZXQgY29ubmVjdHRvOwogICAgY2xhc3Mgc29ja19maWxlIHdyaXRlOwp9CgojIEdyYW50IE9OTFkgdGhlIHNwZWNpZmljIHBlcm1pc3Npb25zIG5lZWRlZCBmb3IgQ1JJLU8gY29tbXVuaWNhdGlvbgphbGxvdyBjb250YWluZXJfdCBjb250YWluZXJfcnVudGltZV90OnVuaXhfc3RyZWFtX3NvY2tldCBjb25uZWN0dG87CmFsbG93IGNvbnRhaW5lcl90IGNvbnRhaW5lcl92YXJfcnVuX3Q6c29ja19maWxlIHdyaXRlOwo=
+            mode: 0644
+            path: /etc/selinux/spyre_device_plugin_minimal.te
+        systemd:
+          units:
+          - contents: |
+              [Unit]
+              Description=Install minimal SELinux policy for spyre device plugin
+              After=multi-user.target
+              [Service]
+              Type=oneshot
+              ExecStartPre=/bin/bash -c 'if [ ! -f /etc/selinux/spyre_device_plugin_minimal.pp ]; then checkmodule -M -m -o /etc/selinux/spyre_device_plugin_minimal.mod /etc/selinux/spyre_device_plugin_minimal.te && semodule_package -o /etc/selinux/spyre_device_plugin_minimal.pp -m /etc/selinux/spyre_device_plugin_minimal.mod; fi'
+              ExecStart=/bin/bash -c 'semodule -i /etc/selinux/spyre_device_plugin_minimal.pp || true'
+              RemainAfterExit=true
+              [Install]
+              WantedBy=multi-user.target
+            enabled: true
+            name: install-spyre-selinux-minimal-policy.service
+          - contents: |
+              [Unit]
+              Description=Setup device plugin directories with permissions and SELinux context
+              After=network-online.target
+              Before=kubelet.service
+              [Service]
+              Type=oneshot
+              # Fix kubelet directory permissions for device plugin socket operations
+              ExecStart=/usr/bin/chmod 770 /var/lib/kubelet/plugins_registry
+              ExecStart=/usr/bin/chmod 770 /var/lib/kubelet/device-plugins
+              # delete device plugin directories before creating it
+              ExecStart=/usr/bin/rm -f /usr/local/etc/device-plugins/complete
+              ExecStart=/usr/bin/rm -rf /usr/local/etc/device-plugins/spyre-config
+              ExecStart=/usr/bin/rm -rf /usr/local/etc/device-plugins/spyre-metrics
+              ExecStart=/usr/bin/rm -rf /usr/local/etc/device-plugins/spyre-sockets
+              ExecStart=/usr/bin/rm -rf /usr/local/etc/device-plugins/metadata
+              # Create device plugin directories
+              ExecStart=/usr/bin/mkdir -p /usr/local/etc/device-plugins/spyre-config
+              ExecStart=/usr/bin/mkdir -p /usr/local/etc/device-plugins/spyre-metrics
+              ExecStart=/usr/bin/mkdir -p /usr/local/etc/device-plugins/spyre-sockets
+              ExecStart=/usr/bin/mkdir -p /usr/local/etc/device-plugins/metadata
+              # Set permissions for group write access (device plugin runs as UID 1001, GID 0)
+              ExecStart=/usr/bin/chmod 770 /usr/local/etc/device-plugins
+              ExecStart=/usr/bin/chmod 770 /usr/local/etc/device-plugins/spyre-config
+              ExecStart=/usr/bin/chmod 770 /usr/local/etc/device-plugins/spyre-metrics
+              ExecStart=/usr/bin/chmod 770 /usr/local/etc/device-plugins/spyre-sockets
+              ExecStart=/usr/bin/chmod 770 /usr/local/etc/device-plugins/metadata
+              # Fix SELinux context for container access
+              ExecStart=/usr/bin/chcon -R -t container_file_t /usr/local/etc/device-plugins
+              ExecStart=/usr/bin/chcon -R -t container_file_t /usr/local/etc/device-plugins/spyre-config
+              ExecStart=/usr/bin/chcon -R -t container_file_t /usr/local/etc/device-plugins/spyre-metrics
+              ExecStart=/usr/bin/chcon -R -t container_file_t /usr/local/etc/device-plugins/spyre-sockets
+              ExecStart=/usr/bin/chcon -R -t container_file_t /usr/local/etc/device-plugins/metadata
+              RemainAfterExit=true
+              [Install]
+              WantedBy=multi-user.target
+            enabled: true
+            name: setup-device-plugin-directories.service
+    EOF
+  register: mc_selinux
+
+- name: Wait for MachineConfig to be applied (node will reboot)
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get node {{ spyre_target_vm_name }}.{{ ocp_domain }} -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+  register: node_status_mc
+  until: node_status_mc.stdout == "True"
+  retries: 60
+  delay: 20
+  when: mc_aiu.changed or mc_selinux.changed
+
+- name: Verify Spyre prerequisites installation is complete
+  debug:
+    msg: "All Spyre prerequisites installed and configured successfully"
