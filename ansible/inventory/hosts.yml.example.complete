@@ -1,0 +1,46 @@
+---
+# Complete example inventory file with all options
+all:
+  children:
+    ibm_hosts:
+      hosts:
+        # Replace with your actual IBM hardware FQDN
+        ibm-server-01.example.com:
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/id_rsa
+          # ansible_port: 22
+          # ansible_become: yes
+          # ansible_become_method: sudo
+
+        # Example: Multiple hosts (uncomment to use)
+        # ibm-server-02.example.com:
+        #   ansible_user: root
+        #   ansible_ssh_private_key_file: ~/.ssh/id_rsa
+
+      # Host group variables (optional - can override group_vars/all.yml)
+      vars:
+        # Uncomment to override default cluster configuration
+        # ocp_cluster_name: my-cluster
+        # ocp_domain: mycompany.com
+        # ocp_worker_count: 3
+        # ocp_worker_memory: 65536
+        # ocp_worker_cpus: 16
+
+# Example: Separate hosts for different environments
+# development:
+#   hosts:
+#     dev-ibm-server.example.com:
+#       ansible_user: root
+#   vars:
+#     ocp_cluster_name: ocp-dev
+#     ocp_worker_count: 1
+#     ocp_worker_memory: 16384
+
+# production:
+#   hosts:
+#     prod-ibm-server.example.com:
+#       ansible_user: root
+#   vars:
+#     ocp_cluster_name: ocp-prod
+#     ocp_worker_count: 4
+#     ocp_worker_memory: 65536

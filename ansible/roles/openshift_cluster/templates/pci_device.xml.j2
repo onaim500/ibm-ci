@@ -1,0 +1,5 @@
+<hostdev mode='subsystem' type='pci' managed='yes'>
+  <source>
+    <address domain='0x{{ spyre_pci_address.split(":")[0] }}' bus='0x{{ spyre_pci_address.split(":")[1] }}' slot='0x{{ spyre_pci_address.split(":")[2].split(".")[0] }}' function='0x{{ spyre_pci_address.split(".")[1] }}'/>
+  </source>
+</hostdev>

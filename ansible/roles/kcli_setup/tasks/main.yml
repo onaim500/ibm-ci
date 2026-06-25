@@ -1,0 +1,97 @@
+---
+- name: Install kcli prerequisites
+  package:
+    name:
+      - libvirt
+      - libvirt-daemon-driver-qemu
+      - qemu-kvm
+      - tar
+    state: present
+
+- name: Add current user to qemu and libvirt groups
+  user:
+    name: "{{ ansible_user_id }}"
+    groups: qemu,libvirt
+    append: yes
+
+- name: Enable and start libvirtd service
+  systemd:
+    name: libvirtd
+    enabled: yes
+    state: started
+
+- name: Check if kcli is already installed
+  command: which kcli
+  register: kcli_installed
+  changed_when: false
+  failed_when: false
+
+- name: Install kcli
+  shell: curl https://raw.githubusercontent.com/karmab/kcli/main/install.sh | bash
+  when: kcli_installed.rc != 0
+  args:
+    creates: /usr/bin/kcli
+
+- name: Check if default libvirt storage pool exists
+  shell: virsh pool-list --all | grep -w default
+  register: default_pool_check
+  changed_when: false
+  failed_when: false
+
+- name: Create default storage pool if it doesn't exist
+  block:
+    - name: Create default pool directory
+      file:
+        path: /var/lib/libvirt/images
+        state: directory
+        mode: '0755'
+
+    - name: Create default storage pool
+      command: kcli create pool -p /var/lib/libvirt/images default
+      when: default_pool_check.rc != 0
+
+    - name: Set ACL for libvirt images directory
+      shell: setfacl -m u:{{ ansible_user_id }}:rwx /var/lib/libvirt/images
+      when: default_pool_check.rc != 0
+
+- name: Check if default network exists
+  shell: virsh net-list --all | grep -w default
+  register: default_net_check
+  changed_when: false
+  failed_when: false
+
+- name: Create default network if it doesn't exist
+  block:
+    - name: Destroy existing default network (if any)
+      command: virsh net-destroy default
+      failed_when: false
+
+    - name: Undefine existing default network (if any)
+      command: virsh net-undefine default
+      failed_when: false
+
+    - name: Create default network with kcli
+      command: kcli create network -c {{ ocp_network_cidr }} default
+  when: default_net_check.rc != 0
+
+- name: Check if SSH key exists
+  stat:
+    path: "{{ ssh_key_path }}"
+  register: ssh_key_stat
+
+- name: Generate SSH key pair if it doesn't exist
+  command: ssh-keygen -t rsa -N "" -f {{ ssh_key_path }}
+  when: not ssh_key_stat.stat.exists
+
+- name: Verify kcli installation
+  command: kcli version
+  register: kcli_version
+  changed_when: false
+
+- name: Display kcli version
+  debug:
+    msg: "kcli version: {{ kcli_version.stdout }}"
+
+- name: Verify kcli setup is complete
+  debug:
+    msg: "kcli setup complete and verified"

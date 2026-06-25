@@ -1,0 +1,47 @@
+---
+# OpenShift Pull Secret
+# Get your pull secret from: https://console.redhat.com/openshift/install/pull-secret
+# Paste the entire JSON content here or provide a path to the file
+ocp_pull_secret_content: ""
+# Alternatively, provide a local file path (will be copied to the remote host)
+# ocp_pull_secret_file: "~/pull_secret.json"
+
+# OpenShift Cluster Configuration
+ocp_cluster_name: ocp
+ocp_domain: example.com
+ocp_network: default
+ocp_network_cidr: 192.168.122.0/24
+ocp_api_ip: 192.168.122.253
+
+# Control Plane Configuration
+ocp_ctlplane_count: 3
+ocp_ctlplane_memory: 16384
+ocp_ctlplane_cpus: 4
+
+# Worker Node Configuration
+ocp_worker_count: 2
+ocp_worker_memory: 32768
+ocp_worker_cpus: 12
+
+# Disk Configuration
+ocp_disk_size: 120
+
+# OpenShift Version
+ocp_version: stable
+#ocp_version: latest
+ocp_tag: "4.20.9"
+
+# Spyre Configuration
+# Which worker node to attach the first Spyre device to (0-indexed)
+spyre_target_worker: 0
+spyre_target_vm_name: "{{ ocp_cluster_name }}-worker-{{ spyre_target_worker }}"
+
+# Paths
+kubeconfig_path: "/root/.kcli/clusters/{{ ocp_cluster_name }}/auth/kubeconfig"
+ssh_key_path: "/root/.ssh/id_rsa"
+ocp_pull_secret_path: "/root/ocp_pull_secret.json"
+
+# Timeouts (in seconds)
+reboot_timeout: 600
+node_ready_timeout: 300
+operator_install_timeout: 600

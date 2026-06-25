@@ -1,0 +1,12 @@
+__pycache__/
+.vault_pass
+*.log
+*.pyc
+*.retry
+**/.DS_Store
+hosts
+hosts.yaml
+hosts.yml
+inventory/hosts
+inventory/hosts.yaml
+inventory/hosts.yml

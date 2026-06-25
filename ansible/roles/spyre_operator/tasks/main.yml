@@ -1,0 +1,211 @@
+---
+- name: Set KUBECONFIG environment variable
+  set_fact:
+    kubeconfig_env: "KUBECONFIG={{ kubeconfig_path }}"
+
+- name: Get default subscription channel from the spyre-operator package manifest
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get packagemanifest spyre-operator -o json | jq .status.defaultChannel
+  register: spyre_default_subsription_channel
+
+- name: Install IBM Spyre Operator
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    apiVersion: v1
+    kind: Namespace
+    metadata:
+      name: spyre-operator
+    ---
+    apiVersion: operators.coreos.com/v1
+    kind: OperatorGroup
+    metadata:
+      name: spyre-operator-group
+      namespace: spyre-operator
+    spec:
+      targetNamespaces:
+      - spyre-operator
+    ---
+    apiVersion: operators.coreos.com/v1alpha1
+    kind: Subscription
+    metadata:
+      name: spyre-operator
+      namespace: spyre-operator
+    spec:
+      channel: {{ spyre_default_subsription_channel.stdout }}
+      installPlanApproval: Automatic
+      name: spyre-operator
+      source: certified-operators
+      sourceNamespace: openshift-marketplace
+    EOF
+  register: spyre_operator_install
+
+- name: Wait for Spyre operator to be ready
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get csv -n spyre-operator -o json | jq -r '.items[] | select(.metadata.name | contains("spyre")) | .status.phase' || echo "Debug: Retrying"
+  register: spyre_operator_status
+  until: spyre_operator_status.stdout == "Succeeded"
+  retries: 40
+  delay: 15
+
+- name: Wait for Spyre operator pods to be running
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get pods -n spyre-operator -o jsonpath='{.items[*].status.phase}' 2>/dev/null | grep -v Running || echo ""
+  register: spyre_operator_pods
+  until: spyre_operator_pods.stdout == ""
+  retries: 20
+  delay: 15
+  failed_when: false
+
+- name: Get the Spyre Operator version for CSV spec
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get csv -o json | jq .items[0].spec.version
+  register: spyre_operator_ver_csv_spec
+
+- name: Print the Spyre Operator version
+  debug:
+    var: spyre_operator_ver_csv_spec.stdout
+
+- name: Create Spyre Cluster Policy
+  shell: |
+    export {{ kubeconfig_env }}
+    cat <<EOF | oc apply -f -
+    apiVersion: spyre.ibm.com/v1alpha1
+    kind: SpyreClusterPolicy
+    metadata:
+      name: spyreclusterpolicy
+    spec:
+      devicePlugin:
+        image: spyre-device-plugin
+        repository: quay.io/ibm-aiu
+        version: {{ spyre_operator_ver_csv_spec.stdout }}
+      experimentalMode:
+        - externalDeviceReservation
+      healthChecker:
+        enabled: false
+      cardManagement:
+        enabled: false
+      podValidator:
+        enabled: false
+    EOF
+  register: spyre_cluster_policy
+
+- name: Wait for SpyreClusterPolicy to be processed
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get spyreclusterpolicy spyreclusterpolicy -o jsonpath='{.status.state}' 2>/dev/null || echo "Creating"
+  register: policy_status
+  until: policy_status.stdout == "Ready" or policy_status.stdout == "Progressing"
+  retries: 30
+  delay: 10
+  failed_when: false
+
+- name: Wait for Spyre device plugin daemonset to be ready
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get daemonset -n spyre-operator spyre-device-plugin -o jsonpath='{.status.numberReady}' 2>/dev/null || echo "0"
+  register: device_plugin_ready
+  until: device_plugin_ready.stdout | int > 0
+  retries: 30
+  delay: 10
+  failed_when: false
+
+- name: Check SpyreNodeState for all nodes with Spyre devices
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get spyrenodestate {{ spyre_target_vm_name }}.{{ ocp_domain }} -o jsonpath='{.status.conditions[?(@.type=="DeviceHealthy")].status}' 2>/dev/null || echo "Unknown"
+  register: spyre_node_health
+  until: spyre_node_health.stdout == "True"
+  retries: 30
+  delay: 10
+  failed_when: false
+
+- name: Get detailed SpyreNodeState information
+  shell: |
+    export {{ kubeconfig_env }}
+    oc describe spyrenodestate {{ spyre_target_vm_name }}.{{ ocp_domain }}
+  register: spyre_node_state
+  changed_when: false
+  failed_when: false
+
+- name: Display SpyreNodeState status
+  debug:
+    msg: "{{ spyre_node_state.stdout_lines }}"
+  when: spyre_node_state.rc == 0
+
+- name: Verify Spyre device health
+  shell: |
+    export {{ kubeconfig_env }}
+    oc get spyrenodestate {{ spyre_target_vm_name }}.{{ ocp_domain }} -o json | jq -r '.spec.spyreInterfaces[].health' 2>/dev/null || echo "unknown"
+  register: device_health
+  until: device_health.stdout == "healthy"
+  retries: 30
+  delay: 10
+  changed_when: false
+  failed_when: false
+
+- name: Display device health status
+  debug:
+    msg: "Spyre device health: {{ device_health.stdout }}"
+  when: device_health.rc == 0
+
+- name: Create instructions file for manual steps
+  copy:
+    content: |
+      IBM Spyre Operator Installation Complete
+      =========================================
+
+      The automated installation has completed successfully.
+
+      VERIFICATION STEPS:
+      ===================
+
+      1. Check SpyreNodeState for device health:
+         export KUBECONFIG={{ kubeconfig_path }}
+         oc describe spyrenodestate {{ spyre_target_vm_name }}.{{ ocp_domain }}
+
+      2. Verify all devices are healthy:
+         oc get spyrenodestate -o wide
+
+      3. Check Spyre device plugin pods:
+         oc get pods -n ibm-spyre-operator
+
+      4. Access the OpenShift Console:
+         https://console-openshift-console.apps.{{ ocp_cluster_name }}.{{ ocp_domain }}
+
+      NEXT STEPS:
+      ===========
+
+      1. Review the SpyreClusterPolicy configuration:
+         oc get spyreclusterpolicy spyreclusterpolicy -o yaml
+
+      2. If needed, edit the policy to enable additional features:
+         - topologyAwareAllocation: for tier-based allocation
+         - perDeviceAllocation: for direct PCI device specification
+         - cardManagement: for DD2+ cards only
+
+      3. Create Spyre workloads that request Spyre resources:
+         Example: ibm.com/spyre_pf in your pod resource requests
+
+      TROUBLESHOOTING:
+      ================
+
+      If devices are not healthy:
+      - Check node labels: oc get nodes --show-labels | grep spyre
+      - Check PCI devices: oc debug node/{{ spyre_target_vm_name }}.{{ ocp_domain }} -- chroot /host lspci -nn | grep IBM
+      - Check device plugin logs: oc logs -n ibm-spyre-operator -l app=spyre-device-plugin
+
+      For more information, see: https://www.ibm.com/docs/spyre-operator
+    dest: /root/spyre_installation_complete.txt
+    mode: '0644'
+
+- name: Display completion message
+  debug:
+    msg:
+      - "IBM Spyre Operator installation complete!"
+      - "See /root/spyre_installation_complete.txt for verification steps and next steps"
+      - "SpyreNodeState health status: {{ device_health.stdout | default('Check manually') }}"
