@@ -167,6 +167,79 @@ See [ansible/README.md](./ansible/README.md) for comprehensive troubleshooting g
 - All credentials saved with restricted permissions (0600)
 - No secrets logged to console (`no_log: true`)
 
+## Prow CI Integration
+
+This repository is onboarded to [OpenShift CI (Prow)](https://docs.ci.openshift.org/) for automated testing. The CI configuration lives in [openshift/release](https://github.com/openshift/release).
+
+### How It Works
+
+```
+PR opened on rh-ecosystem-edge/ibm-ci
+        │
+        ▼
+   Prow triggers ci-operator
+        │
+        ├─► "images" job (auto, every PR)
+        │     Builds Containerfile → verifies image builds cleanly
+        │
+        └─► "deploy-spyre-operator" job (manual: /test deploy-spyre-operator)
+              │
+              ▼
+        ci-operator builds the "ibm-ci" image from Containerfile
+        (UBI9 + ansible + make + all repo files via COPY . .)
+              │
+              ▼
+        Creates a pod using the built image with:
+          - Vault secrets mounted at /var/run/ibm-ci/
+          - IBM_HOST env var set to target hardware
+              │
+              ▼
+        Deploy script (ibm-ci-deploy-commands.sh) runs:
+          1. Decodes SSH private key from Vault
+          2. Copies pull secret from Vault
+          3. Sets ocp_pull_secret_file in group_vars/all.yml
+          4. Generates Ansible inventory with target host
+          5. Runs: make -C ansible install
+              │
+              ▼
+        Ansible connects via SSH to IBM Spyre hardware
+        and runs all 5 deployment stages (~90-120 min)
+```
+
+### CI Files in openshift/release
+
+| Path | Purpose |
+|------|---------|
+| `ci-operator/config/rh-ecosystem-edge/ibm-ci/` | CI operator config (image build + test definitions) |
+| `ci-operator/step-registry/ibm-ci/deploy/` | Step-registry ref: deploy script, metadata, credentials |
+| `ci-operator/jobs/rh-ecosystem-edge/ibm-ci/` | Generated Prow jobs (auto-generated, never edit manually) |
+| `core-services/prow/02_config/rh-ecosystem-edge/ibm-ci/` | Prow plugins and Tide merge automation |
+
+### Credentials (Vault)
+
+Secrets are stored in [DPTP Vault](https://vault.ci.openshift.org) and auto-synced to the CI cluster:
+
+| Vault Key | Mounted At | Used For |
+|-----------|-----------|----------|
+| `private-key` | `/var/run/ibm-ci/private-key` | Base64-encoded SSH key for target host |
+| `pull-secret` | `/var/run/ibm-ci/pull-secret` | Red Hat pull secret JSON for image registry |
+
+Managed via secret collection at [selfservice.vault.ci.openshift.org](https://selfservice.vault.ci.openshift.org). Synced to Kubernetes secret `ibm-ci` in namespace `test-credentials`.
+
+### Triggering CI Jobs
+
+On any PR to this repo:
+- **`/test images`** — runs automatically, builds the Containerfile
+- **`/test deploy-spyre-operator`** — manual trigger, runs full Ansible deployment on IBM hardware
+
+### The Containerfile
+
+The `Containerfile` serves dual purpose:
+1. **Defines the CI execution environment** — installs ansible, make, openssh
+2. **Bundles the repo** — `COPY . .` includes all ansible playbooks and roles in the image
+
+This is required because Prow step-registry pods do not auto-mount source code. The image must contain everything needed to run the deployment.
+
 ## 📝 License
 
 This automation project is provided as-is for IBM Spyre Operator installation.
