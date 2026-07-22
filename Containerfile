@@ -5,3 +5,4 @@ RUN dnf install -y python3 python3-pip openssh-clients make && \
     dnf clean all
 
 WORKDIR /ibm-ci
+COPY . .
